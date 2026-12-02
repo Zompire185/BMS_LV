@@ -19,3 +19,8 @@ Firmware for the **LV battery BMS** of the FE-02 (Ferrara Squadra Corse), v3.2 f
 Uses the AD7280 library by Fabio Travagli.
 
 Logs recorded from this BMS are in [LV-Logs](https://github.com/Zompire185/LV-Logs).
+
+## Working on this repository with Claude
+
+[`CLAUDE.md`](CLAUDE.md) holds the rules Claude Code follows here: descriptive branch names, and the
+README updated after every piece of work.
