@@ -5,6 +5,9 @@
  *
  * REVISION HISTORY:
  * - v3.2 JOHN OLAWUYI: Enhanced for new PCB design (24/02/2026)
+ * - v3.3 (14/12/2026): recovery charge mode (commands C + Y, X to stop) so an
+ *        over-discharged pack can be charged through the main terminals; cell
+ *        voltage conversion fixed to the AD7280A transfer function.
  *
  * Hardware: Custom PCB with Arduino-compatible microcontroller
  * Battery:  8s12p Lithium-ion pack
@@ -21,6 +24,7 @@
 
 #include <AD7280.h>
 #include <avr/wdt.h>
+#include <EEPROM.h>
 #include <avr/sleep.h>
 #include <math.h>
 #include <Arduino.h>
@@ -98,8 +102,27 @@ const float TEMP_FAN_START       = 40.0;
 const float CURRENT_MAX_DISCHARGE = 150.0;
 const float CURRENT_MAX_CHARGE    = -50.0;
 
+// ----------------------------------------------------------------------------
+// Recovery charge (commands C then Y; X stops it)
+// Lets an over-discharged pack be charged through the main terminals: cells
+// between RECOVERY_CELL_FLOOR and VOLTAGE_MIN do not raise UNDERVOLTAGE, so the
+// error output (D2) stays low and the relay can close. Overvoltage,
+// temperature, overcurrent, sensor and communication errors stay active.
+// ----------------------------------------------------------------------------
+const float RECOVERY_CELL_FLOOR      = 2.50;  // V: any cell below -> refused/stopped
+const float RECOVERY_DONE_V          = 3.10;  // V: all cells above -> back to normal limits
+const float RECOVERY_MAX_CHARGE_A    = 5.0;   // A: low-current charge while cells are low
+const float RECOVERY_MAX_DISCHARGE_A = 3.0;   // A: a load is drawing current -> stop
+                                              //    (sensor reads ~0.6-0.8 A at rest)
+const unsigned long RECOVERY_TIMEOUT_MS  = 4UL * 60UL * 60UL * 1000UL;  // 4 h
+const unsigned long RECOVERY_CURRENT_MS  = 500;    // current must be out of range this long
+const unsigned long RECOVERY_CONFIRM_MS  = 15000;  // time to send Y after C
+const int     EE_RECOVERY_ADDR   = 0;      // one-shot "start in recovery" flag
+const uint8_t EE_RECOVERY_MAGIC  = 0xA5;
+
 // AD7280 hardware alert thresholds (8-bit register values)
 const uint16_t ADC_VLOW  = 128;  // ~3.0V undervoltage
+const uint16_t ADC_VLOW_RECOVERY = 96;  // ~2.5V, used only during recovery charge
 const uint16_t ADC_VHIGH = 199;  // ~4.12V overvoltage
 const uint16_t ADC_TLOW  = 187;
 const uint16_t ADC_THIGH = 59;
@@ -157,6 +180,11 @@ bool       systemOK   = false;
 byte       errorFlags = ERROR_NONE;
 ChargeMode chargeMode = CHARGE_OFF;
 
+bool          recoveryActive      = false;
+unsigned long recoveryStart       = 0;
+unsigned long recoveryCurrentBad  = 0;   // when the current first went out of range (0 = ok)
+unsigned long recoveryConfirmBy   = 0;   // C was sent; Y accepted until this time (0 = none)
+
 unsigned long lastConversionTime  = 0;
 unsigned long lastTempTime        = 0;
 unsigned long lastOpenWireTime    = 0;
@@ -189,10 +217,13 @@ uint16_t findMax(uint16_t* array, int length)
     return maxVal;
   }
 
-// AD7280: 1 LSB = 1.22mV for cell voltage channels
+// AD7280A cell channels: 12-bit code over 1 V..5 V, V = 1 V + code x 976.6 uV.
+// (The previous code x 1.22 mV read ~0.4 V low near 3.5 V, so the 4.125 V
+// overvoltage limit only tripped at a real ~4.3 V. The balancing targets below
+// already use this formula: 2867 = 3.80 V, 3071 = 4.00 V, 3200 = 4.125 V.)
 float rawToVoltage(uint16_t raw) 
   {
-    return (raw * 1.22f) / 1000.0f;
+    return 1.0f + (raw * 4.0f) / 4096.0f;
   }
 
 // Calibration: adjust R_SERIES, BETA, R_NOMINAL to match actual NTC thermistors
@@ -297,25 +328,35 @@ void readAllVoltages()
       }
   }
 
+void stopRecovery(const __FlashStringHelper* why);
+
 void checkVoltageLimits() 
   {
+    bool allRecovered = true;
     for (int i = 0; i < TOTAL_CELLS; i++) 
       {
-        if (cellVoltages[i] == 0xFFFF) continue;
+        if (cellVoltages[i] == 0xFFFF) { allRecovered = false; continue; }
         float v = rawToVoltage(cellVoltages[i]);
+        if (v < RECOVERY_DONE_V) allRecovered = false;
         if (v > VOLTAGE_MAX) 
           {
             errorFlags |= ERROR_OVERVOLTAGE;
             Serial.print(F("⚠ OVERVOLTAGE Cell ")); Serial.print(i + 1);
             Serial.print(F(": ")); Serial.print(v, 3); Serial.println(F(" V"));
           }
-        if (v < VOLTAGE_MIN) 
+        // During recovery charge only a cell below the hard floor is an error.
+        float uvLimit = recoveryActive ? RECOVERY_CELL_FLOOR : VOLTAGE_MIN;
+        if (v < uvLimit) 
           {
             errorFlags |= ERROR_UNDERVOLTAGE;
             Serial.print(F("⚠ UNDERVOLTAGE Cell ")); Serial.print(i + 1);
             Serial.print(F(": ")); Serial.print(v, 3); Serial.println(F(" V"));
+            if (recoveryActive)
+              stopRecovery(F("a cell is below 2.50 V - inspect it, do not charge through the main terminals"));
           }
       }
+    if (recoveryActive && allRecovered)
+      stopRecovery(F("all cells above 3.10 V - recovery complete, normal limits active"));
   }
 
 /**
@@ -695,6 +736,94 @@ void printDataReport()
   }
 
 // ============================================================================
+// Recovery Charge
+// ============================================================================
+
+void setUndervoltageAlert(uint16_t vlow) 
+  {
+    if (!adcStack.threshold(vlow, ADC_VHIGH, ADC_TLOW, ADC_THIGH))
+      Serial.println(F("⚠ AD7280 threshold update failed"));
+  }
+
+// persist = true remembers the request in EEPROM so that, if the relay latch
+// needs a reset to close, the board starts once in recovery after that reset.
+void startRecovery(bool persist) 
+  {
+    byte otherErrors = errorFlags & (byte)~ERROR_UNDERVOLTAGE;
+    float vmin = getMinVoltage();
+    if (otherErrors != ERROR_NONE) 
+      {
+        Serial.print(F("✗ Recovery refused: other errors active (0x"));
+        Serial.print(otherErrors, HEX); Serial.println(F(")"));
+        return;
+      }
+    if (vmin < RECOVERY_CELL_FLOOR) 
+      {
+        Serial.print(F("✗ Recovery refused: lowest cell ")); Serial.print(vmin, 3);
+        Serial.println(F(" V is below 2.50 V - inspect/charge that cell group on its own"));
+        return;
+      }
+    stopBalancing();
+    recoveryActive     = true;
+    recoveryStart      = millis();
+    recoveryCurrentBad = 0;
+    errorFlags &= (byte)~ERROR_UNDERVOLTAGE;
+    setUndervoltageAlert(ADC_VLOW_RECOVERY);
+    if (persist) EEPROM.update(EE_RECOVERY_ADDR, EE_RECOVERY_MAGIC);
+    Serial.println(F("\n✓ RECOVERY CHARGE active"));
+    Serial.println(F("  Undervoltage ignored down to 2.50 V; OV/temp/current/sensor still active."));
+    Serial.println(F("  Charge at 5 A or less. No loads on the pack. Stops at 4 h,"));
+    Serial.println(F("  on any load, above 5 A, or when all cells reach 3.10 V. X = stop now."));
+    Serial.println(F("  If the relay stays open, press RESET: the board restarts once in recovery."));
+  }
+
+void stopRecovery(const __FlashStringHelper* why) 
+  {
+    if (!recoveryActive) return;
+    recoveryActive     = false;
+    recoveryCurrentBad = 0;
+    EEPROM.update(EE_RECOVERY_ADDR, 0xFF);
+    setUndervoltageAlert(ADC_VLOW);
+    Serial.print(F("\n■ Recovery charge stopped: ")); Serial.println(why);
+  }
+
+void updateRecovery(unsigned long now) 
+  {
+    if (recoveryConfirmBy != 0 && (long)(now - recoveryConfirmBy) > 0) 
+      {
+        recoveryConfirmBy = 0;
+        Serial.println(F("Recovery not confirmed - cancelled"));
+      }
+    if (!recoveryActive) return;
+
+    if (errorFlags & (byte)~ERROR_UNDERVOLTAGE) 
+      { stopRecovery(F("another error was raised")); return; }
+
+    if (now - recoveryStart > RECOVERY_TIMEOUT_MS) 
+      { stopRecovery(F("4 h timeout")); return; }
+
+    bool currentBad = (batteryCurrent >  RECOVERY_MAX_DISCHARGE_A) ||
+                      (batteryCurrent < -RECOVERY_MAX_CHARGE_A);
+    if (!currentBad) { recoveryCurrentBad = 0; return; }
+    if (recoveryCurrentBad == 0) { recoveryCurrentBad = now; return; }
+    if (now - recoveryCurrentBad >= RECOVERY_CURRENT_MS) 
+      {
+        if (batteryCurrent > 0) stopRecovery(F("discharge current - disconnect all loads"));
+        else                    stopRecovery(F("charge current above 5 A - lower the charger current"));
+      }
+  }
+
+void printRecoveryStatus(unsigned long now) 
+  {
+    if (!recoveryActive) return;
+    Serial.print(F("[RECOVERY] min cell ")); Serial.print(getMinVoltage(), 3);
+    Serial.print(F(" V  max cell ")); Serial.print(getMaxVoltage(), 3);
+    Serial.print(F(" V  current ")); Serial.print(batteryCurrent, 2);
+    Serial.print(F(" A  time left ")); Serial.print((RECOVERY_TIMEOUT_MS - (now - recoveryStart)) / 60000UL);
+    Serial.println(F(" min"));
+  }
+
+// ============================================================================
 // Serial Commands
 // ============================================================================
 
@@ -709,6 +838,7 @@ void printHelp()
     Serial.println(F("  S - Stop balancing"));
     Serial.println(F("  R - Reset error flags"));
     Serial.println(F("  O - Trigger open wire check"));
+    Serial.println(F("  C - Recovery charge (then Y to confirm), X - stop it"));
     Serial.println(F("  H - This help message\n"));
   }
 
@@ -729,6 +859,21 @@ void processSerialCommands()
         case 'r': case 'R': clearErrors(); break;
         case 'o': case 'O': checkOpenWire(); Serial.println(F("✓ Open wire check done")); break;
         case 'h': case 'H': case '?': printHelp(); break;
+        case 'c': case 'C':
+          recoveryConfirmBy = millis() + RECOVERY_CONFIRM_MS;
+          Serial.println(F("Recovery charge: lets cells between 2.50 V and 3.00 V be charged."));
+          Serial.println(F("Check: charger set to 5 A or less, no loads connected, someone present."));
+          Serial.println(F("Send Y within 15 s to start."));
+          break;
+        case 'y': case 'Y':
+          if (recoveryConfirmBy != 0) { recoveryConfirmBy = 0; startRecovery(true); }
+          else Serial.println(F("Nothing to confirm - send C first"));
+          break;
+        case 'x': case 'X':
+          recoveryConfirmBy = 0;
+          if (recoveryActive) stopRecovery(F("stopped by user (X)"));
+          else Serial.println(F("Recovery charge is not active"));
+          break;
         case '\n': case '\r': break;
         default:
           Serial.print(F("Unknown command '")); Serial.print(cmd);
@@ -748,7 +893,7 @@ void setup()
     while (!Serial && (millis() - t0 < 3000)) delay(10);
 
     Serial.println(F("\n╔═════════════════════════════════════════════════╗"));
-    Serial.println(F("║    Formula SAE - BMS LV Controller  v3.2          ║"));
+    Serial.println(F("║    Formula SAE - BMS LV Controller  v3.3          ║"));
     Serial.println(F("║          8s12p Lithium-ion Pack                   ║"));
     Serial.println(F("╚═══════════════════════════════════════════════════╝\n"));
 
@@ -825,6 +970,14 @@ void setup()
     readCurrent();
     Serial.println(F("✓ Initial readings done"));
 
+    //  One-shot recovery restart (C + Y, then RESET) 
+    if (EEPROM.read(EE_RECOVERY_ADDR) == EE_RECOVERY_MAGIC) 
+      {
+        EEPROM.update(EE_RECOVERY_ADDR, 0xFF);   // only once
+        Serial.println(F("Recovery charge was requested before reset"));
+        startRecovery(false);
+      }
+
     //  Seed timers 
     unsigned long now   = millis();
     lastConversionTime  = now;
@@ -868,6 +1021,7 @@ void loop()
 
     // 3. Current read (every cycle)
     readCurrent();
+    updateRecovery(now);
 
     // 4. Open wire check (every 5s)
     if (now - lastOpenWireTime >= OPEN_WIRE_INTERVAL) 
@@ -903,6 +1057,7 @@ void loop()
       {
         lastReportTime = now;
         printDataReport();
+        printRecoveryStatus(now);
       }
 
     // 9. Serial command handler
